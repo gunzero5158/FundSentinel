@@ -121,3 +121,8 @@
  .modal input,.modal select,.modal textarea {font-size:16px;min-width:0;max-width:100%;}
  .modal-actions-row {flex-wrap:wrap;}
 }
+.saved-channel-actions{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.saved-channel-actions button{margin-left:0}
+.saved-channel-actions .secondary{margin-top:0;min-height:32px;padding:5px 12px;font-size:12px}
+.backup-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+.backup-actions .secondary{margin-top:0}

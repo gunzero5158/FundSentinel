@@ -6,7 +6,8 @@ import {positionSchema,ruleSchema,validateOcr} from '@/lib/validation';
 import {emptyWorkspace,evaluate,latest,VERSION,applyRule,ruleDimension,pendingActions} from '@/lib/domain';
 import {demoWorkspace} from '@/lib/demo';
 import {fetchFund,historicalPeak,manualPeak} from '@/lib/fetcher';
-import {armChannel,compactOutbox,deliverPending,queueNotifications,validateEndpoint} from '@/lib/notifications';
+import {armChannel,compactOutbox,deliverPending,queueNotifications,sendChannel,testMessage,validateEndpoint} from '@/lib/notifications';
+import {mergeImportedWorkspace} from '@/lib/workspace-import';
 
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
@@ -14,7 +15,7 @@ export const maxDuration=60;
 type Context={params:Promise<{path:string[]}>};
 // Same-origin requests are always accepted, so opening the local app as localhost or 127.0.0.1 both work.
 function verifyOrigin(r:NextRequest){const origin=r.headers.get('origin');const self=`${r.nextUrl.protocol}//${r.headers.get('host')}`,expected=process.env.APP_URL||self;if(origin && origin!==expected && origin!==self)throw new HttpError(403,'请求来源不匹配');}
-async function body(r:NextRequest){if(Number(r.headers.get('content-length')??0)>900_000)throw new HttpError(413,'请求过大');const text=await r.text();if(text.length>900_000)throw new HttpError(413,'请求过大');try{return JSON.parse(text);}catch{throw new HttpError(400,'JSON 格式无效');}}
+async function body(r:NextRequest,maxBytes=900_000){if(Number(r.headers.get('content-length')??0)>maxBytes)throw new HttpError(413,'请求过大');const text=await r.text();if(text.length>maxBytes)throw new HttpError(413,'请求过大');try{return JSON.parse(text);}catch{throw new HttpError(400,'JSON 格式无效');}}
 function secretMatches(value:string|null){const expected=process.env.MONITOR_SECRET;if(!expected||expected.length<32||!value)return false;const a=Buffer.from(expected),b=Buffer.from(value);return a.length===b.length&&timingSafeEqual(a,b);}
 async function syncUser(user:string,codes?:string[],final=true,evaluateOnly=false){
   const w=await load(user),revision=w.revision;w.syncErrors=[];
@@ -77,7 +78,7 @@ async function handle(r:NextRequest,ctx:Context){
       return NextResponse.json({records:validateOcr(Array.isArray(parsed)?parsed:parsed.records)});
     }
     if(r.method!=='POST')throw new HttpError(404,'接口不存在');
-    const data=await body(r);
+    const data=await body(r,route==='import-workspace'?2_500_000:900_000);
     if(route==='demo'){
       if(cloud())throw new HttpError(400,'合成演示仅在本地工作区提供，云端请录入真实持仓');
       if(w.positions.length)throw new HttpError(409,'已有数据，不能覆盖导入演示');
@@ -152,6 +153,19 @@ async function handle(r:NextRequest,ctx:Context){
       const input=z.object({kind:z.enum(['bark','wecom','feishu','dingtalk','pushplus','serverchan']),endpoint:z.string().max(2000),enabled:z.boolean()}).parse(data);validateEndpoint(input.kind,input.endpoint);
       const old=w.channels.find(c=>c.id===input.kind),c={...input,id:input.kind,cursor:old?.cursor};if(!old?.enabled&&c.enabled)armChannel(w,c);
       w.channels=[...w.channels.filter(c=>c.kind!==input.kind),c];
+    }else if(route==='test-channel'){
+      const {id}=z.object({id:z.string().max(80)}).parse(data);
+      const c=w.channels.find(ch=>ch.id===id);
+      if(!c)throw new HttpError(404,'通知通道不存在');
+      if(!c.enabled)throw new HttpError(400,'该通知通道已停用');
+      try{await sendChannel(c,testMessage(c.kind),'净值哨兵 · 通知通道测试');}
+      catch(e){throw new HttpError(502,`测试发送失败：${e instanceof Error?e.message:'请求失败'}`);}
+      if(c.kind!=='wechat')return NextResponse.json(publicWorkspace(w));
+      c.remaining=Math.max(0,(c.remaining??0)-1);
+    }else if(route==='import-workspace'){
+      const imported=await mergeImportedWorkspace(w,data,fetchFund);
+      await save(user,imported,revision);
+      return NextResponse.json(publicWorkspace(imported));
     }else if(route==='remove-channel'){
       const {id}=z.object({id:z.string()}).parse(data);w.channels=w.channels.filter(c=>c.id!==id);w.deliveries=w.deliveries.filter(d=>d.channelId!==id);
     }else if(route==='remove-rule'){

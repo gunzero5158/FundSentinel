@@ -22,13 +22,22 @@ export function message(alerts:Alert[],w:Workspace,limit=18000){
   const more=blocks.length-kept.length;
   return kept.join('\n\n')+(more?`\n\n……另有 ${more} 条提醒，请打开看板查看`:'')+footer;
 }
-export async function sendChannel(c:Channel,body:string):Promise<void>{
+const KIND_LABELS:Record<Channel['kind'],string>={
+  bark:'Bark（iOS）',wecom:'企业微信机器人',feishu:'飞书机器人',dingtalk:'钉钉机器人',
+  pushplus:'PushPlus',serverchan:'Server酱',wechat:'微信小程序订阅',wechatOfficial:'微信服务号'
+};
+// Format Beijing time (UTC+8) consistently across runtimes for channel connectivity tests.
+export function testMessage(kind:Channel['kind']):string{
+  const beijing=new Date(Date.now()+8*3600_000).toISOString().slice(0,19).replace('T',' ');
+  return `这是一条通道连通性测试消息，并非真实净值触发提醒。\n通知平台：${KIND_LABELS[kind]??kind}\n发送时间：${beijing}（北京时间）\n\n${DISCLAIMER}`;
+}
+export async function sendChannel(c:Channel,body:string,title='净值哨兵 · 指标触发汇总'):Promise<void>{
   if(c.kind==='wechatOfficial'){const {sendOfficial}=await import('./wechat-official');await sendOfficial(c.endpoint,body);return;}
   if(c.kind==='wechat'){
     if(!c.remaining||c.remaining<=0)throw new Error('微信订阅额度不足');
-    const {sendWechat}=await import('./wechat');await sendWechat(c.endpoint,'基金自定义指标触发');return;
+    const {sendWechat}=await import('./wechat');await sendWechat(c.endpoint,title==='净值哨兵 · 指标触发汇总'?'基金自定义指标触发':title);return;
   }
-  const u=validateEndpoint(c.kind,c.endpoint),title='净值哨兵 · 指标触发汇总';let payload:unknown;
+  const u=validateEndpoint(c.kind,c.endpoint);let payload:unknown;
   switch(c.kind){
     case 'bark':payload={title,body,group:'FundSentinel',url:process.env.APP_URL||undefined};break;
     case 'wecom':payload={msgtype:'markdown',markdown:{content:`${title}\n${body}`}};break;

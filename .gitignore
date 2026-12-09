@@ -16,3 +16,4 @@ docs/*
 !docs/HANDOFF.md
 docs/local/
 tests/verify_edit.mjs
+tests/verify-mobile-rules.ts
