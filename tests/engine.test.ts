@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorkspace,evaluate,positionMetrics,fundMetrics,ruleValue,transition,Rule,Fund,Position,effectiveRules,applyRule,pendingActions} from '../lib/domain';
+import {emptyWorkspace,evaluate,positionMetrics,fundMetrics,ruleValue,transition,Rule,Fund,Position,effectiveRules,applyRule,pendingActions,resetWatermark,stopSummary} from '../lib/domain';
 import {parseEastmoney,historicalPeak,extractAssignment} from '../lib/fetcher';
 import {positionSchema,validateOcr} from '../lib/validation';
 import {validateEndpoint} from '../lib/notifications';
@@ -87,4 +87,40 @@ test('daily volatility alerts on each day past the threshold instead of waiting 
   const r={...rule('FUND_DAILY_VOL',3),step:1,buffer:.5};let result=transition(undefined,r,3.5,'2026-10-10');assert.ok(result.notify);
   result=transition(result.state,r,3.2,'2026-10-11');assert.ok(result.notify&&!result.escalation);
   result=transition(result.state,r,2.9,'2026-10-12');assert.equal(result.notify,false);assert.equal(transition(result.state,r,3.2,'2026-10-12').notify,false);
+});
+
+test('gap captures intermediate high and alerts once using latest NAV, ignoring earlier peaks',()=>{
+  const w=emptyWorkspace(),f=fund([2,1.1,1.3,1.2]);
+  const p={...position(),hwm:1.1,lastEvaluated:'2026-10-11'};
+  w.positions=[p];w.funds[p.code]=f;
+  evaluate(w);evaluate(w,true);
+  assert.equal(p.hwm,1.3);assert.equal(p.hwmDate,'2026-10-12');
+  assert.equal(w.alerts.length,1);near(w.alerts[0].value,100/13);
+  assert.equal(w.alerts[0].date,'2026-10-13');
+});
+test('reset cannot bypass pending or known corporate actions',()=>{
+  const w=emptyWorkspace(),p=position(),f=fund([1,1.5,1.1]);
+  w.positions=[p];w.funds[p.code]=f;f.history[2].dividend='分红';
+  assert.equal(resetWatermark(w,p),false);
+  evaluate(w);assert.equal(p.hwm,1.2);assert.equal(resetWatermark(w,p),false);
+  assert.ok(p.needsCalibration);
+});
+test('reset preserves observation start and unrelated states without replaying old highs',()=>{
+  const w=emptyWorkspace(),p=position(),f=fund([1,1.5,1.1]);
+  w.positions=[p];w.funds[p.code]=f;w.rules=[rule(),{...rule('FUND_STAGE_DD'),id:'stage',window:0}];
+  w.states={'r:p':{status:'TRIGGERED'},'stage:p':{status:'TRIGGERED'},'r:stop:p':{status:'ARMED'}};
+  assert.ok(resetWatermark(w,p));assert.equal(p.addedAt,'2026-10-10');
+  assert.deepEqual(Object.keys(w.states).sort(),['r:stop:p','stage:p']);
+  evaluate(w);assert.equal(p.hwm,1.1);near(ruleValue(w.rules[1],p,f)!,100*0.4/1.5);
+});
+test('paused fixed stop yields to enabled built-in floor, including after a previous trigger',()=>{
+  const w=emptyWorkspace(),p={...position(),hwm:1},f=fund([1,.91]);
+  const fixed={...rule('FIXED_STOP_LOSS',1000),id:'loss',basis:'amount' as const};
+  w.positions=[p];w.funds[p.code]=f;w.rules=[rule(),fixed];
+  w.states['r:stop:p']={status:'TRIGGERED',value:9};
+  evaluate(w);assert.equal(w.alerts.length,0);assert.match(stopSummary(p,w.rules),/1000元/);
+  fixed.paused=true;evaluate(w,true);assert.match(stopSummary(p,w.rules),/8%/);
+  assert.deepEqual(w.alerts.map(a=>a.title),['本金止损线']);
+  w.rules[0].stopLoss=0;assert.match(stopSummary(p,w.rules),/未启用/);
+  w.rules[0].stopLoss=8;w.rules[0].paused=true;assert.match(stopSummary(p,w.rules),/未启用/);
 });

@@ -3,7 +3,7 @@ import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {z} from 'zod';
 import {cloud,HttpError,identify,load,save,publicWorkspace,admin} from '@/lib/store';
 import {positionSchema,ruleSchema,validateOcr} from '@/lib/validation';
-import {emptyWorkspace,evaluate,latest,VERSION,applyRule,ruleDimension,pendingActions} from '@/lib/domain';
+import {emptyWorkspace,evaluate,latest,VERSION,applyRule,ruleDimension,pendingActions,resetWatermark} from '@/lib/domain';
 import {demoWorkspace} from '@/lib/demo';
 import {fetchFund,historicalPeak,manualPeak} from '@/lib/fetcher';
 import {armChannel,compactOutbox,deliverPending,queueNotifications,sendChannel,testMessage,validateEndpoint} from '@/lib/notifications';
@@ -115,7 +115,7 @@ async function handle(r:NextRequest,ctx:Context){
         peak=historicalPeak(f,mode,input.start,input.manual);
       }
       w.funds[input.code]=f;
-      const p={id:existing?.id??randomUUID(),code:input.code,ruleBindings:existing?.ruleBindings,holding:input.holding,shares:input.holding?input.shares!:0,cost:input.holding?input.cost!:0,hwm:peak.nav,hwmDate:peak.date,addedAt:existing&&!isCodeChanged?existing.addedAt:t.date,needsCalibration:false,lastEvaluated:t.date};
+      const p={id:existing?.id??randomUUID(),code:input.code,ruleBindings:existing?.ruleBindings,holding:input.holding,shares:input.holding?input.shares!:0,cost:input.holding?input.cost!:0,hwm:peak.nav,hwmDate:peak.date,addedAt:existing&&!isCodeChanged?existing.addedAt:t.date,needsCalibration:false,lastEvaluated:input.peakMode==='keep'?existing?.lastEvaluated:t.date};
       w.positions=existing?w.positions.map(old=>old.id===p.id?p:old):[...w.positions,p];
       if(isCodeChanged&&existing){
         const oldCode=existing.code;
@@ -141,9 +141,7 @@ async function handle(r:NextRequest,ctx:Context){
       evaluate(w,true);
     }else if(route==='reset-hwm'){
       const {id}=z.object({id:z.string()}).parse(data),p=w.positions.find(p=>p.id===id);if(!p)throw new HttpError(404,'持仓不存在');
-      const t=latest(w.funds[p.code]);p.hwm=t.nav;p.hwmDate=t.date;p.addedAt=t.date;p.needsCalibration=false;
-      for(const key of Object.keys(w.states))if(key.endsWith(`:${p.id}`))delete w.states[key];
-      p.lastEvaluated=t.date;
+      if(!resetWatermark(w,p))throw new HttpError(400,'分红或拆分后，请先核对持仓份额与成本再重置水位线');
     }else if(route==='wechat-subscribe'){
       const c=w.channels.find(c=>c.kind==='wechat');if(!c)throw new HttpError(400,'请先通过微信登录');
       if(!c.enabled)armChannel(w,c);c.enabled=true;c.remaining=(c.remaining??0)+1;
@@ -171,6 +169,7 @@ async function handle(r:NextRequest,ctx:Context){
     }else if(route==='remove-rule'){
       const {id}=z.object({id:z.string()}).parse(data);w.rules=w.rules.filter(v=>v.id!==id);for(const p of w.positions)for(const [dimension,bound] of Object.entries(p.ruleBindings??{}))if(bound===id)delete p.ruleBindings![dimension];
       for(const key of Object.keys(w.states))if(key.startsWith(`${id}:`))delete w.states[key];
+      evaluate(w,true);
     }else if(route==='archive-position'){
       const {id}=z.object({id:z.string()}).parse(data),p=w.positions.find(p=>p.id===id);if(!p)throw new HttpError(404,'持仓不存在');p.holding=false;p.shares=0;p.cost=0;
       evaluate(w);

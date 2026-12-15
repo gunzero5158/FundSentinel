@@ -145,6 +145,29 @@ export function transition(s: RuleState | undefined,r: Rule,value: number,date: 
 }
 // Corporate actions the position has not been evaluated past; lastEvaluated is the cursor and must survive re-evaluation.
 export const pendingActions=(p: Position,f: Fund)=>f.history.filter(x=>x.dividend && x.date>(p.lastEvaluated??'') && x.date>=p.addedAt);
+export function resetWatermark(w:Workspace,p:Position):boolean {
+  const f=w.funds[p.code];
+  if(p.needsCalibration || pendingActions(p,f).length)return false;
+  const t=latest(f);
+  p.hwm=t.nav;
+  p.hwmDate=t.date;
+  // Keep the observation start and the evaluation cursor for independent rules.
+  for(const r of w.rules)if(r.type.startsWith('TRAILING_STOP_'))delete w.states[`${r.id}:${p.id}`];
+  return true;
+}
+
+export function activeStop(rules:Rule[]){
+  const fixed=rules.find(r=>r.type==='FIXED_STOP_LOSS'&&!r.paused);
+  if(fixed)return {rule:fixed,threshold:fixed.threshold,unit:fixed.basis==='amount'?'元':'%',builtIn:false};
+  const trailing=rules.find(r=>!r.paused&&stopLossOf(r)>0);
+  if(trailing)return {rule:trailing,threshold:stopLossOf(trailing),unit:'%',builtIn:true};
+}
+
+export function stopSummary(p:Position,rules:Rule[]){
+  if(p.needsCalibration)return '本金止损暂停，需先校准成本和份额';
+  const stop=activeStop(rules);
+  return stop?`${stop.builtIn?'移动止盈内置止损':'固定止损'} · 持仓亏损 ≥ ${stop.threshold}${stop.unit} 时提醒`:'未启用本金止损提醒';
+}
 // force re-runs the current NAV date after a rule or position change; rule states keep it idempotent.
 export function evaluate(w: Workspace,force=false): Workspace {
   for(const p of w.positions){
@@ -156,12 +179,20 @@ export function evaluate(w: Workspace,force=false): Workspace {
       p.needsCalibration=true;
       for(const a of actions){const id=`corporate:${p.id}:${a.date}`;if(!w.alerts.some(x=>x.id===id))addAlert(w,{id,code:p.code,ruleId:'corporate',date:a.date,title:'分红除权校准提醒：请确认份额与成本',value:0,threshold:0,label:a.dividend,escalation:false,read:false});}
     }
-    if(!p.needsCalibration && t.nav>p.hwm){p.hwm=t.nav;p.hwmDate=t.date;}
+    if(!p.needsCalibration){
+      for(const point of f.history){
+        if(point.date<p.addedAt || point.date<p.hwmDate || point.date<=(p.lastEvaluated??''))continue;
+        if(point.nav>p.hwm){p.hwm=point.nav;p.hwmDate=point.date;}
+      }
+      // New positions can already have today's cursor when initialized at cost.
+      if(t.nav>p.hwm){p.hwm=t.nav;p.hwmDate=t.date;}
+    }
     const rules=effectiveRules(w,p.code);
+    const floor=activeStop(rules);
     for(const r of rules){
-      // An explicit stop-loss rule on the fund takes over from the trailing rule's built-in floor.
-      const stop=stopLossOf(r);
-      if(stop>0 && p.holding && !p.needsCalibration && p.cost>0 && !rules.some(x=>x.type==='FIXED_STOP_LOSS')){
+      if(r.type.startsWith('TRAILING_STOP_')&&!floor?.builtIn)delete w.states[`${r.id}:stop:${p.id}`];
+      if(floor?.builtIn && floor.rule===r && p.holding && !p.needsCalibration && p.cost>0){
+        const stop=floor.threshold;
         const {step,buffer}=RULE_DEFAULTS.FIXED_STOP_LOSS,loss=-positionMetrics(p,f).ret;
         const key=`${r.id}:stop:${p.id}`,next=transition(w.states[key],{...r,threshold:stop,step,buffer:Math.min(buffer,stop/2)},loss,t.date);w.states[key]=next.state;
         if(next.notify)addAlert(w,{id:`${key}:${t.date}`,code:p.code,ruleId:r.id,date:t.date,title:STOP_LOSS_TITLE,value:loss,threshold:stop,label:r.label,escalation:next.escalation,read:false});

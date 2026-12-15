@@ -321,7 +321,7 @@
           <canvas canvas-id="adjChart" class="chart"/>
 
           <button class="primary" @tap="editPosition">修改持仓信息</button>
-          <button @tap="resetHwm">重置最高水位线</button>
+          <button :disabled="selected.needsCalibration" @tap="resetHwm">重置最高水位线</button>
           <button class="danger-btn" @tap="deletePosition">删除此基金</button>
           <button @tap="page='dashboard'">返回看板</button>
         </view>
@@ -334,6 +334,7 @@
             </view>
             <button class="mini-sync" @tap="openRule(null,selected.code)">+ 专属规则</button>
           </view>
+          <text class="muted">{{stopSummary(selected,selectedEffectiveRules)}}</text>
           <view class="strategy-item" v-for="r in selectedEffectiveRules" :key="r.id">
             <view class="row">
               <text class="tag">{{r.code===selected.code?'此基金专属':isBoundRule(selected,r.id)?'已选规则（共享）':'继承全局默认'}}</text>
@@ -343,7 +344,7 @@
               <text class="fund">{{ruleName(r)}}</text>
               <text class="rule-threshold-sm">{{r.threshold}}{{ruleUnitText(r)}}</text>
             </view>
-            <text class="muted">{{RULE_NAMES[r.type]}} · {{ruleDetailLine(r)}}</text>
+            <text class="muted">{{RULE_NAMES[r.type]}} · {{ruleDetailLine(r,false)}}</text>
             <view class="row-actions">
               <button @tap="editDetailRule(r)">{{r.code===selected.code?'编辑专属参数':'单独调整此基金'}}</button>
             </view>
@@ -376,7 +377,7 @@
 
         <template v-if="form.peakMode==='manual'">
           <text class="field-label">历史高点输入方式</text>
-          <picker :range="['按历史最高净值','按最高浮盈率 %']" @change="form.manualBasis=$event.detail.value===1?'return':'nav'">
+          <picker :range="['按历史最高净值','按最高浮盈率 %']" @change="form.manualBasis=Number($event.detail.value)===1?'return':'nav'">
             <view class="picker">{{form.manualBasis==='return'?'按最高浮盈率 %':'按历史最高净值'}}（点击切换）</view>
           </picker>
           <text class="field-label">{{form.manualBasis==='nav'?'历史最高净值（不低于最新净值）':'持仓最高浮盈率 %（不低于当前浮盈）'}}</text>
@@ -456,7 +457,7 @@
 
         <template v-if="ruleForm.type.startsWith('FIXED_')">
           <text class="field-label">阈值计算口径</text>
-          <picker :range="['按百分比（%）','按金额（元）']" @change="onBasisChange($event.detail.value===1?'amount':'pct')">
+          <picker :range="['按百分比（%）','按金额（元）']" @change="onBasisChange(Number($event.detail.value)===1?'amount':'pct')">
             <view class="picker">{{ruleForm.basis==='amount'?'按金额（元）':'按百分比（%）'}}（点击切换）</view>
           </picker>
         </template>
@@ -468,7 +469,7 @@
           <text class="field-label">回撤监控开启门槛：最高浮盈曾 ≥（%）</text>
           <input v-model="ruleForm.activation" type="digit" placeholder="达到该浮盈比例才开始回撤监控"/>
           <text class="field-label">本金止损线：持仓亏损 ≥（%，填 0 关闭）</text>
-          <input v-model="ruleForm.stopLoss" type="digit" placeholder="浮盈未达门槛前的兜底止损线"/>
+          <input v-model="ruleForm.stopLoss" type="digit" placeholder="固定止损暂停时使用此设置"/>
         </template>
 
         <template v-if="ruleForm.type!=='FUND_DAILY_VOL'">
@@ -527,7 +528,7 @@ import {onPullDownRefresh} from '@dcloudio/uni-app';
 import {API_ORIGIN} from '../../config';
 import {
   emptyWorkspace,latest,positionMetrics,fundMetrics,effectiveRules,
-  ruleName,ruleDescription,ruleValue,stopLossOf,DEFAULT_STOP_LOSS,
+  ruleName,ruleDescription,ruleValue,stopSummary,stopLossOf,DEFAULT_STOP_LOSS,
   VERSION,RULE_NAMES,RULE_TYPES,DISCLAIMER
 } from '../../../lib/domain';
 import {RULE_DEFAULTS} from '../../../lib/rule-defaults';
@@ -718,14 +719,14 @@ const canPickWechatFile=typeof wx!=='undefined'&&typeof wx.chooseMessageFile==='
 const ruleUnitText=r=>ruleUnit(r.type,r.basis);
 const ruleScopeText=r=>r.type==='PORTFOLIO_DD'?'组合全局':r.code?fundName(r.code)+' 专属':'全局默认';
 const ruleSummaryText=r=>ruleDescription(r)||RULE_META[r.type]?.summary||'';
-const ruleDetailLine=r=>{
+const ruleDetailLine=(r,showFloor=true)=>{
   const u=ruleUnitText(r);
   const parts=[];
   if(r.type.startsWith('TRAILING_'))parts.push(`浮盈曾 ≥ ${r.activation}% 开启`);
   parts.push(`指标 ≥ ${r.threshold}${u} 触发`);
   if(r.type==='FUND_DAILY_VOL')parts.push('每个净值日独立判断');
   else parts.push(`每增 ${r.step}${u} 追报 · 低于 ${Number((r.threshold-r.buffer).toFixed(2))}${u} 复位`);
-  if(stopLossOf(r)>0)parts.push(`亏损 ≥ ${stopLossOf(r)}% 止损`);
+  if(showFloor&&stopLossOf(r)>0)parts.push(`亏损 ≥ ${stopLossOf(r)}% 止损`);
   return parts.join(' · ');
 };
 const formatSyncTime=iso=>{try{return new Date(iso).toLocaleString('zh-CN');}catch{return iso;}};
@@ -775,10 +776,14 @@ async function syncAll(){
   if(state.value.demo)return notice('演示数据不支持同步真实净值');
   await act(async()=>{
     const codes=Array.from(new Set(held.value.map(p=>p.code)));
+    const errors=[];
     for(let i=0;i<codes.length;i+=4){
-      state.value=await api('sync',{codes:codes.slice(i,i+4),final:false});
+      const batch=await api('sync',{codes:codes.slice(i,i+4),final:false});
+      errors.push(...(batch.syncErrors||[]));
+      state.value={...batch,syncErrors:[...errors]};
     }
-    state.value=await api('sync',{codes:[],final:true});
+    const result=await api('sync',{codes:[],final:true});
+    state.value={...result,syncErrors:[...errors,...(result.syncErrors||[])]};
     if(state.value.syncErrors && state.value.syncErrors.length)notice(state.value.syncErrors[0]);
     else notice('净值同步与策略核算完成');
   });
@@ -808,6 +813,12 @@ async function savePosition(){
     const f=form.value;
     if(!/^\d{6}$/.test(f.code.trim()))throw new Error('请输入 6 位基金代码');
     if(!(Number(f.shares)>0) || !(Number(f.cost)>0))throw new Error('请填写有效的持有份额与成本单价');
+    if(f.peakMode==='manual'){
+      const byReturn=f.manualBasis==='return';
+      const raw=String((byReturn?f.peakReturn:f.manual)??'').trim();
+      if(!raw||!Number.isFinite(Number(raw))||(byReturn?Number(raw)<0:Number(raw)<=0))
+        throw new Error(byReturn?'请填写非负的最高浮盈率':'请填写正数历史最高净值');
+    }
     const payload={
       id:f.id||undefined,code:f.code.trim(),holding:true,
       shares:Number(f.shares),cost:Number(f.cost),peakMode:f.peakMode,
@@ -874,28 +885,27 @@ function editDetailRule(r){
   else openRule(r,code);
 }
 function onRuleTypeChange(newType){
+  if(newType===ruleForm.value.type)return;
   const oldDefault=RULE_META[ruleForm.value.type].defaultRuleName;
   const oldSummary=RULE_META[ruleForm.value.type].summary;
   ruleForm.value.type=newType;
   ruleForm.value.basis='pct';
   if(newType==='PORTFOLIO_DD')ruleForm.value.code='';
-  if(!ruleForm.value.id){
-    const preset=RULE_DEFAULTS[newType];
-    if(ruleForm.value.name===oldDefault)ruleForm.value.name=RULE_META[newType].defaultRuleName;
-    if(ruleForm.value.description===oldSummary)ruleForm.value.description=RULE_META[newType].summary;
-    ruleForm.value.threshold=String(preset.threshold);
-    ruleForm.value.activation=String(preset.activation);
-    ruleForm.value.stopLoss=newType.startsWith('TRAILING_')?String(DEFAULT_STOP_LOSS):'0';
-    ruleForm.value.step=String(preset.step);
-    ruleForm.value.buffer=String(preset.buffer);
-  }
+  const preset=RULE_DEFAULTS[newType];
+  if(ruleForm.value.name===oldDefault)ruleForm.value.name=RULE_META[newType].defaultRuleName;
+  if(ruleForm.value.description===oldSummary)ruleForm.value.description=RULE_META[newType].summary;
+  Object.assign(ruleForm.value,{
+    threshold:String(preset.threshold),activation:String(preset.activation),
+    stopLoss:newType.startsWith('TRAILING_')?String(DEFAULT_STOP_LOSS):'0',
+    step:String(preset.step),buffer:String(preset.buffer),window:'252',historyYears:0
+  });
 }
 function onBasisChange(newBasis){
-  ruleForm.value.basis=newBasis;
-  if(!ruleForm.value.id){
-    if(newBasis==='amount'){ruleForm.value.threshold='';ruleForm.value.step='';ruleForm.value.buffer='0';}
-    else{const preset=RULE_DEFAULTS[ruleForm.value.type];ruleForm.value.threshold=String(preset.threshold);ruleForm.value.step=String(preset.step);ruleForm.value.buffer=String(preset.buffer);}
-  }
+  const draft=ruleForm.value;
+  if(newBasis===draft.basis)return;
+  const preset=RULE_DEFAULTS[draft.type];
+  draft.basis=newBasis;
+  for(const field of ['threshold','step','buffer'])draft[field]=newBasis==='amount'?'':String(preset[field]);
 }
 function onSaveModeChange(mode){
   ruleForm.value.saveMode=mode;
@@ -906,6 +916,7 @@ function onSaveModeChange(mode){
 async function saveRule(){
   await act(async()=>{
     const rf=ruleForm.value,dailyVol=rf.type==='FUND_DAILY_VOL',trailing=rf.type.startsWith('TRAILING_');
+    if(trailing&&[rf.stopLoss,rf.activation].some(v=>!String(v??'').trim()))throw new Error('请填写开启门槛与本金止损线，填 0 关闭内置止损');
     if(rf.threshold===''||!Number.isFinite(Number(rf.threshold)))throw new Error('请填写有效的触发阈值');
     if(!dailyVol && (rf.step===''||!Number.isFinite(Number(rf.step))||rf.buffer===''||!Number.isFinite(Number(rf.buffer))))throw new Error('请填写有效的追报步长与复位缓冲');
     let effectiveId=rf.saveMode==='create_new'?undefined:(rf.id||undefined);

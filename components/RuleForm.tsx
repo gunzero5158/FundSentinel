@@ -298,7 +298,7 @@ export default function RuleForm({
                 />
                 <span className="input-suffix">%</span>
               </div>
-              <small className="form-hint">买入后一路下跌、移动止盈尚未开启时的兜底提醒；填 0 关闭</small>
+              <small className="form-hint">启用固定止损时优先使用固定止损，暂停后恢复此设置。填 0 关闭内置止损。</small>
             </label>
           )}
 
